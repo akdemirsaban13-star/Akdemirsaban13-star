@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BrowseHere TV HLS Oynatıcı (Drive Sürümü)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body, html {
+      width: 100%;
+      height: 100%;
+      background-color: #000;
+      overflow: hidden;
+      font-family: sans-serif;
+      color: #fff;
+    }
+    video {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      background: #000;
+    }
+    #status-bar {
+      position: fixed;
+      top: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(10, 12, 18, 0.92);
+      color: #fff;
+      padding: 12px 26px;
+      border-radius: 10px;
+      border: 2px solid #00b3ff;
+      z-index: 9999;
+      font-size: 18px;
+      transition: opacity 0.4s;
+      pointer-events: none;
+    }
+    #remote-hint {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: rgba(0, 0, 0, 0.75);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      color: #ccc;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      z-index: 9000;
+      pointer-events: none;
+    }
+    #tv-menu {
+      position: fixed;
+      top: 0;
+      left: -420px;
+      width: 400px;
+      height: 100vh;
+      background: rgba(12, 14, 20, 0.96);
+      border-right: 2px solid #00b3ff;
+      z-index: 10000;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      transition: left 0.25s ease;
+    }
+    #tv-menu.open { left: 0; }
+    #tv-menu h2 {
+      font-size: 20px;
+      color: #00b3ff;
+      border-bottom: 1px solid #333;
+      padding-bottom: 10px;
+    }
+    .url-box { display: flex; flex-direction: column; gap: 8px; }
+    .url-box input {
+      width: 100%;
+      padding: 12px;
+      border-radius: 6px;
+      border: 1px solid #444;
+      background: #1c1f2b;
+      color: #fff;
+      font-size: 15px;
+    }
+    .url-box button, .channel-item {
+      width: 100%;
+      padding: 13px 15px;
+      border-radius: 6px;
+      border: 1px solid #333;
+      background: #1c1f2b;
+      color: #fff;
+      font-size: 16px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .url-box button { background: #0077b6; font-weight: bold; text-align: center; }
+    .channel-item.active { border-color: #00b3ff; background: rgba(0, 179, 255, 0.2); }
+    button:focus, input:focus {
+      background: #00b3ff !important;
+      color: #fff !important;
+      outline: 3px solid #fff !important;
+    }
+    .channel-list {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .menu-footer { font-size: 13px; color: #aaa; line-height: 1.5; }
+  </style>
+</head>
+<body>
+
+  <div id="status-bar">Yayın hazırlanıyor...</div>
+  <div id="remote-hint">Menü: <b>Yukarı (▲)</b> | Oynat/Duraklat: <b>OK</b> | Sar: <b>◄ / ►</b></div>
+
+  <aside id="tv-menu" aria-hidden="true">
+    <h2>Kanal Listesi & Yayın Linki</h2>
+    <div class="url-box">
+      <input type="text" id="custom-url-input" placeholder="M3U8 yayın linkini yapıştırın..." />
+      <button type="button" id="load-url-btn">Yayını Başlat</button>
+    </div>
+    <div class="channel-list" id="channel-list"></div>
+    <div class="menu-footer">
+      • Yukarı / Aşağı ile seçin, OK ile açın<br>
+      • Kapatmak için Sol (◄) veya Geri tuşuna basın
+    </div>
+  </aside>
+
+  <video id="player" playsinline></video>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js"></script>
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      const statusBar = document.getElementById('status-bar');
+      const tvMenu = document.getElementById('tv-menu');
+      const channelListEl = document.getElementById('channel-list');
+      const customUrlInput = document.getElementById('custom-url-input');
+      const loadUrlBtn = document.getElementById('load-url-btn');
+      const video = document.getElementById('player');
+
+      const channels = [
+        { name: '1. Mux Test Yayını (1080p)', url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8' },
+        { name: '2. Big Buck Bunny (HLS)', url: 'https://test-streams.mux.dev/test_001/stream.m3u8' },
+        { name: '3. Tears of Steel (HD)', url: 'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8' }
+      ];
+
+      let currentChannelIndex = 0;
+      let hls = null;
+      let reconnectTimer = null;
+      let statusTimeout = null;
+
+      const showStatus = (msg, hideAfter = 3500) => {
+        statusBar.textContent = msg;
+        statusBar.style.opacity = '1';
+        clearTimeout(statusTimeout);
+        if (hideAfter > 0) {
+          statusTimeout = setTimeout(() => { statusBar.style.opacity = '0'; }, hideAfter);
+        }
+      };
+
+      const renderChannels = () => {
+        channelListEl.innerHTML = '';
+        channels.forEach((ch, idx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'channel-item' + (idx === currentChannelIndex ? ' active' : '');
+          btn.textContent = ch.name;
+          btn.addEventListener('click', () => {
+            currentChannelIndex = idx;
+            loadStream(ch.url, ch.name);
+            toggleMenu(false);
+          });
+          channelListEl.appendChild(btn);
+        });
+      };
+
+      const toggleMenu = (forceState) => {
+        const isOpen = typeof forceState === 'boolean' ? forceState : !tvMenu.classList.contains('open');
+        if (isOpen) {
+          renderChannels();
+          tvMenu.classList.add('open');
+          tvMenu.setAttribute('aria-hidden', 'false');
+          const activeBtn = channelListEl.querySelector('.channel-item.active') || customUrlInput;
+          setTimeout(() => activeBtn.focus(), 50);
+        } else {
+          tvMenu.classList.remove('open');
+          tvMenu.setAttribute('aria-hidden', 'true');
+          video.focus();
+        }
+      };
+
+      const startPlayback = () => {
+        video.play().catch(() => {
+          video.muted = true;
+          video.play().then(() => {
+            showStatus('Sessiz başlatıldı. Sesi açmak için OK tuşuna basın.', 5000);
+          }).catch(() => {
+            showStatus('Başlatmak için OK tuşuna basın.', 0);
+          });
+        });
+      };
+
+      const loadStream = (streamUrl, title = 'Yayın') => {
+        clearTimeout(reconnectTimer);
+        showStatus('Yükleniyor: ' + title + '...', 0);
+
+        if (hls) {
+          hls.destroy();
+          hls = null;
+        }
+
+        if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+          hls = new Hls({ maxBufferLength: 30, enableWorker: true });
+          hls.loadSource(streamUrl);
+          hls.attachMedia(video);
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            showStatus('Oynatılıyor: ' + title, 3000);
+            startPlayback();
+          });
+
+          hls.on(Hls.Events.ERROR, (event, data) => {
+            if (data.fatal) {
+              showStatus('Bağlantı koptu. 5 sn içinde yeniden bağlanılıyor...', 0);
+              reconnectTimer = setTimeout(() => loadStream(streamUrl, title), 5000);
+            }
+          });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          video.src = streamUrl;
+          startPlayback();
+          showStatus('Oynatılıyor: ' + title, 3000);
+        } else {
+          showStatus('Hata: HLS desteklenmiyor.', 0);
+        }
+      };
+
+      loadUrlBtn.addEventListener('click', () => {
+        const val = customUrlInput.value.trim();
+        if (val) {
+          channels.unshift({ name: 'Özel Link (' + val.slice(0, 20) + '...)', url: val });
+          currentChannelIndex = 0;
+          loadStream(val, 'Özel Yayın');
+          toggleMenu(false);
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        const isMenuOpen = tvMenu.classList.contains('open');
+        const key = e.key;
+        const code = e.keyCode;
+
+        if (key === 'Escape' || key === 'Backspace' || code === 4 || code === 10009) {
+          if (isMenuOpen && document.activeElement !== customUrlInput) {
+            e.preventDefault();
+            toggleMenu(false);
+            return;
+          }
+        }
+
+        if (isMenuOpen) {
+          const focusables = [customUrlInput, loadUrlBtn, ...Array.from(channelListEl.querySelectorAll('.channel-item'))];
+          const currentIdx = focusables.indexOf(document.activeElement);
+
+          if (key === 'ArrowDown' || code === 40) {
+            e.preventDefault();
+            focusables[(currentIdx + 1) % focusables.length].focus();
+          } else if (key === 'ArrowUp' || code === 38) {
+            e.preventDefault();
+            focusables[(currentIdx - 1 + focusables.length) % focusables.length].focus();
+          } else if (key === 'ArrowLeft' || code === 37) {
+            if (document.activeElement !== customUrlInput) {
+              e.preventDefault();
+              toggleMenu(false);
+            }
+          }
+          return;
+        }
+
+        if (key === 'Enter' || code === 23 || code === 13 || key === 'MediaPlayPause') {
+          e.preventDefault();
+          if (video.muted) {
+            video.muted = false;
+            showStatus('Ses açıldı', 2000);
+          } else if (video.paused) {
+            video.play();
+            showStatus('Oynatılıyor', 1500);
+          } else {
+            video.pause();
+            showStatus('Duraklatıldı', 1500);
+          }
+        } else if (key === 'ArrowRight' || code === 39) {
+          e.preventDefault();
+          video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 10);
+          showStatus('İleri +10 sn', 1500);
+        } else if (key === 'ArrowLeft' || code === 37) {
+          e.preventDefault();
+          video.currentTime = Math.max(0, video.currentTime - 10);
+          showStatus('Geri -10 sn', 1500);
+        } else if (key === 'ArrowUp' || code === 38 || key === 'm' || key === 'M') {
+          e.preventDefault();
+          toggleMenu(true);
+        } else if (key === 'PageUp' || key === 'ChannelUp' || code === 33 || code === 427) {
+          e.preventDefault();
+          currentChannelIndex = (currentChannelIndex + 1) % channels.length;
+          loadStream(channels[currentChannelIndex].url, channels[currentChannelIndex].name);
+        } else if (key === 'PageDown' || key === 'ChannelDown' || code === 34 || code === 428) {
+          e.preventDefault();
+          currentChannelIndex = (currentChannelIndex - 1 + channels.length) % channels.length;
+          loadStream(channels[currentChannelIndex].url, channels[currentChannelIndex].name);
+        }
+      });
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const paramUrl = urlParams.get('url');
+      if (paramUrl) {
+        channels.unshift({ name: 'URL Yayını', url: paramUrl });
+        loadStream(paramUrl, 'URL Yayını');
+      } else {
+        loadStream(channels[0].url, channels[0].name);
+      }
+    });
+  </script>
+</body>
+</html>
